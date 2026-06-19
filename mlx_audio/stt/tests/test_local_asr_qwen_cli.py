@@ -64,6 +64,20 @@ class FailingPostprocessor:
         raise RuntimeError("llm unavailable")
 
 
+class MetadataPostprocessor:
+    def process(self, text, context):
+        del context
+        return text.replace("ASR", "ASR 接口")
+
+    def metadata(self):
+        return {
+            "provider": "ollama",
+            "base_url": "http://127.0.0.1:11434/api/chat",
+            "model": "qwen3.5:4b",
+            "hotwords_path": "/tmp/hotwords.txt",
+        }
+
+
 def fake_audio_metadata(path):
     del path
     return cli.AudioMetadata(duration_sec=1.25, sample_rate=16000, channels=1)
@@ -342,6 +356,142 @@ def test_postprocessor_failure_falls_back_to_asr_text(tmp_path, capsys):
     assert metadata["postprocess"]["fallback"] == "asr_text"
 
 
+def test_postprocess_metadata_excludes_api_key(tmp_path):
+    audio = write_audio(tmp_path)
+    archive_dir = tmp_path / "runs"
+
+    code = cli.main(
+        [
+            "transcribe",
+            "--input",
+            str(audio),
+            "--postprocess",
+            "--archive-dir",
+            str(archive_dir),
+        ],
+        deps=deps(postprocessor=MetadataPostprocessor()),
+    )
+
+    metadata_text = (run_dir(archive_dir) / "metadata.json").read_text("utf-8")
+    metadata = json.loads(metadata_text)
+
+    assert code == 0
+    assert "secret" not in metadata_text
+    assert metadata["postprocess"]["requested"] is True
+    assert metadata["postprocess"]["provider"] == "ollama"
+    assert metadata["postprocess"]["base_url"] == "http://127.0.0.1:11434/api/chat"
+    assert metadata["postprocess"]["model"] == "qwen3.5:4b"
+    assert metadata["postprocess"]["hotwords_path"] == "/tmp/hotwords.txt"
+
+
+def test_config_init_writes_config_and_hotwords(tmp_path, capsys):
+    config_path = tmp_path / "config.json"
+    hotwords_path = tmp_path / "hotwords.txt"
+
+    code = cli.main(
+        [
+            "config",
+            "init",
+            "--config",
+            str(config_path),
+            "--hotwords-path",
+            str(hotwords_path),
+        ],
+        deps=deps(),
+    )
+
+    captured = capsys.readouterr()
+    config = json.loads(config_path.read_text("utf-8"))
+
+    assert code == 0
+    assert "created config" in captured.err
+    assert config["postprocess"]["base_url"] == "http://127.0.0.1:11434/api/chat"
+    assert config["postprocess"]["model"] == "qwen3.5:4b"
+    assert "api_key" in config["postprocess"]
+    assert config["postprocess"]["thinking_enabled"] is False
+    assert hotwords_path.exists()
+
+
+def test_load_local_config_expands_paths(tmp_path):
+    config_path = tmp_path / "config.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "daemon": {
+                    "socket_path": str(tmp_path / "daemon.sock"),
+                    "archive_dir": str(tmp_path / "runs"),
+                },
+                "asr": {"model": "m", "chunk_seconds": 12},
+                "postprocess": {
+                    "enabled": True,
+                    "base_url": "http://127.0.0.1:11434/api/chat",
+                    "model": "qwen3.5:4b",
+                    "api_key": "secret",
+                    "thinking_enabled": True,
+                    "hotwords_path": str(tmp_path / "hotwords.txt"),
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    config = cli.load_local_asr_config(config_path)
+
+    assert config.daemon.socket_path == tmp_path / "daemon.sock"
+    assert config.daemon.archive_dir == tmp_path / "runs"
+    assert config.asr.model == "m"
+    assert config.asr.chunk_seconds == 12
+    assert config.postprocess.enabled is True
+    assert config.postprocess.api_key == "secret"
+    assert config.postprocess.thinking_enabled is True
+
+
+def test_daemon_rejects_postprocess_when_config_disabled(tmp_path):
+    audio = write_audio(tmp_path)
+    daemon = cli.LocalASRDaemon(
+        socket_path=tmp_path / "daemon.sock",
+        pid_file=tmp_path / "daemon.pid",
+        model="m",
+        archive_dir=tmp_path / "runs",
+        deps=deps(),
+        postprocess_capability_enabled=False,
+    )
+
+    response = daemon._dispatch(
+        {
+            "action": "transcribe",
+            "input": str(audio),
+            "postprocess": True,
+        }
+    )
+
+    assert response["ok"] is False
+    assert "postprocess requested" in response["error"]
+    assert not (tmp_path / "runs").exists()
+
+
+def test_daemon_request_uses_asr_config_defaults(tmp_path):
+    options = cli.options_from_daemon_request(
+        {"input": str(tmp_path / "input.wav")},
+        default_model="fallback-model",
+        default_archive_dir=tmp_path / "runs",
+        default_asr_config=cli.ASRRuntimeConfig(
+            model="config-model",
+            language="zh",
+            chunk_seconds=12,
+            chunk_overlap_seconds=1,
+            prefill_step_size=99,
+        ),
+    )
+
+    assert options.model == "config-model"
+    assert options.language_requested == "zh"
+    assert options.language == "Chinese"
+    assert options.chunk_seconds == 12
+    assert options.chunk_overlap_seconds == 1
+    assert options.prefill_step_size == 99
+
+
 def test_fixed_window_segmenter_chunks_long_audio():
     audio = cli.AudioData(
         samples=np.zeros(95, dtype=np.float32), sample_rate=1, channels=1
@@ -512,6 +662,32 @@ def test_require_daemon_fails_without_direct_fallback(tmp_path, capsys, monkeypa
     assert code == 1
     assert captured.out == ""
     assert "daemon unavailable" in captured.err
+
+
+def test_postprocess_request_fails_if_daemon_unavailable(tmp_path, capsys, monkeypatch):
+    audio = write_audio(tmp_path)
+
+    def fake_daemon(options, socket_path):
+        del options, socket_path
+        raise RuntimeError("socket missing")
+
+    monkeypatch.setattr(cli, "transcribe_via_daemon", fake_daemon)
+
+    code = cli.main(
+        [
+            "transcribe",
+            "--input",
+            str(audio),
+            "--postprocess",
+            "--socket-path",
+            str(tmp_path / "daemon.sock"),
+        ]
+    )
+
+    captured = capsys.readouterr()
+    assert code == 1
+    assert captured.out == ""
+    assert "postprocess requires daemon" in captured.err
 
 
 def test_install_shim_writes_executable_client(tmp_path, capsys):

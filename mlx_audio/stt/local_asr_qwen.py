@@ -24,6 +24,11 @@ from typing import Any, Callable, Mapping, Protocol, Sequence
 
 import numpy as np
 
+from mlx_audio.stt.local_asr_qwen_postprocess import (
+    LLMPostprocessor,
+    PostprocessConfig,
+)
+
 DEFAULT_MODEL_REPO = "mlx-community/Qwen3-ASR-0.6B-8bit"
 DEFAULT_LOCAL_MODEL = Path("models/Qwen3-ASR-0.6B-8bit")
 DEFAULT_ARCHIVE_DIR = Path("~/.local/share/local-asr-qwen/runs").expanduser()
@@ -31,6 +36,8 @@ DEFAULT_RUNTIME_DIR = Path("~/Library/Application Support/local-asr-qwen").expan
 DEFAULT_SOCKET_PATH = DEFAULT_RUNTIME_DIR / "local-asr-qwen.sock"
 DEFAULT_PID_FILE = DEFAULT_RUNTIME_DIR / "local-asr-qwen.pid"
 DEFAULT_LOG_FILE = Path("~/Library/Logs/local-asr-qwen/daemon.log").expanduser()
+DEFAULT_CONFIG_PATH = Path("~/.config/local-asr-qwen/config.json").expanduser()
+DEFAULT_HOTWORDS_PATH = Path("~/.config/local-asr-qwen/hotwords.txt").expanduser()
 MODEL_ENV = "LOCAL_ASR_QWEN_MODEL"
 
 
@@ -66,6 +73,30 @@ LANGUAGE_ALIASES: Mapping[str, str] = {
     "ru": "Russian",
     "russian": "Russian",
 }
+
+
+@dataclass(frozen=True)
+class DaemonRuntimeConfig:
+    socket_path: Path = DEFAULT_SOCKET_PATH
+    pid_file: Path = DEFAULT_PID_FILE
+    log_file: Path = DEFAULT_LOG_FILE
+    archive_dir: Path = DEFAULT_ARCHIVE_DIR
+
+
+@dataclass(frozen=True)
+class ASRRuntimeConfig:
+    model: str = ""
+    language: str | None = None
+    chunk_seconds: float = 30.0
+    chunk_overlap_seconds: float = 2.0
+    prefill_step_size: int = 2048
+
+
+@dataclass(frozen=True)
+class LocalASRConfig:
+    daemon: DaemonRuntimeConfig
+    asr: ASRRuntimeConfig
+    postprocess: PostprocessConfig
 
 
 @dataclass(frozen=True)
@@ -150,6 +181,9 @@ class PostprocessResult:
     enabled: bool
     status: str
     fallback: str | None = None
+    requested: bool = False
+    metadata: Mapping[str, Any] = field(default_factory=dict)
+    elapsed_sec: float = 0.0
 
 
 class ASRRunner(Protocol):
@@ -404,6 +438,104 @@ def default_model() -> str:
     return DEFAULT_MODEL_REPO
 
 
+def load_local_asr_config(path: Path | None) -> LocalASRConfig:
+    """Load daemon-side JSON config, using built-in defaults when missing."""
+
+    payload: Mapping[str, Any] = {}
+    if path and path.expanduser().exists():
+        payload = json.loads(path.expanduser().read_text(encoding="utf-8"))
+
+    daemon_payload = payload.get("daemon", {}) if isinstance(payload, dict) else {}
+    asr_payload = payload.get("asr", {}) if isinstance(payload, dict) else {}
+    postprocess_payload = (
+        payload.get("postprocess", {}) if isinstance(payload, dict) else {}
+    )
+
+    daemon = DaemonRuntimeConfig(
+        socket_path=_config_path(
+            daemon_payload.get("socket_path"), DEFAULT_SOCKET_PATH
+        ),
+        pid_file=_config_path(daemon_payload.get("pid_file"), DEFAULT_PID_FILE),
+        log_file=_config_path(daemon_payload.get("log_file"), DEFAULT_LOG_FILE),
+        archive_dir=_config_path(
+            daemon_payload.get("archive_dir"), DEFAULT_ARCHIVE_DIR
+        ),
+    )
+    asr = ASRRuntimeConfig(
+        model=str(asr_payload.get("model") or default_model()),
+        language=(
+            str(asr_payload.get("language"))
+            if asr_payload.get("language") is not None
+            else None
+        ),
+        chunk_seconds=float(asr_payload.get("chunk_seconds", 30.0)),
+        chunk_overlap_seconds=float(asr_payload.get("chunk_overlap_seconds", 2.0)),
+        prefill_step_size=int(asr_payload.get("prefill_step_size", 2048)),
+    )
+    return LocalASRConfig(
+        daemon=daemon,
+        asr=asr,
+        postprocess=PostprocessConfig.from_mapping(postprocess_payload),
+    )
+
+
+def _config_path(value: Any, default: Path) -> Path:
+    if value is None or str(value).strip() == "":
+        return default
+    return Path(str(value)).expanduser()
+
+
+def sample_config_payload(hotwords_path: Path) -> dict[str, Any]:
+    return {
+        "daemon": {
+            "socket_path": str(DEFAULT_SOCKET_PATH),
+            "archive_dir": str(DEFAULT_ARCHIVE_DIR),
+        },
+        "asr": {
+            "model": default_model(),
+            "language": None,
+            "chunk_seconds": 30,
+            "chunk_overlap_seconds": 2,
+            "prefill_step_size": 2048,
+        },
+        "postprocess": {
+            "enabled": False,
+            "provider": "ollama",
+            "base_url": "http://127.0.0.1:11434/api/chat",
+            "model": "qwen3.5:4b",
+            "api_key": "",
+            "temperature": 0.3,
+            "thinking_enabled": False,
+            "timeout_seconds": 30,
+            "hotwords_path": str(hotwords_path),
+        },
+    }
+
+
+def init_config_files(config_path: Path, hotwords_path: Path) -> None:
+    config_path = config_path.expanduser()
+    hotwords_path = hotwords_path.expanduser()
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    hotwords_path.parent.mkdir(parents=True, exist_ok=True)
+    if not config_path.exists():
+        write_json(config_path, sample_config_payload(hotwords_path))
+        print(f"[local-asr-qwen] created config {config_path}", file=sys.stderr)
+    else:
+        print(f"[local-asr-qwen] config exists {config_path}", file=sys.stderr)
+    if not hotwords_path.exists():
+        hotwords_path.write_text(
+            "# One hotword per line.\n"
+            "Hermes Agent\n"
+            "local-asr-qwen\n"
+            "Qwen3-ASR\n"
+            "MLX Audio\n",
+            encoding="utf-8",
+        )
+        print(f"[local-asr-qwen] created hotwords {hotwords_path}", file=sys.stderr)
+    else:
+        print(f"[local-asr-qwen] hotwords exists {hotwords_path}", file=sys.stderr)
+
+
 def normalize_language(language: str | None) -> str | None:
     """Map Hermes-style short language tags to Qwen language names."""
 
@@ -487,7 +619,7 @@ def run_pipeline(options: TranscribeOptions, deps: Dependencies) -> RoundResult:
             "total_sec": total_sec,
             "load_sec": load_sec,
             "asr_sec": asr_sec,
-            "postprocess_sec": 0.0,
+            "postprocess_sec": postprocess.elapsed_sec,
         },
     )
 
@@ -505,9 +637,11 @@ def apply_postprocess(
             enabled=False,
             status="skipped",
             fallback=None,
+            requested=False,
         )
 
     start = time.perf_counter()
+    metadata = postprocessor_metadata(deps.postprocessor)
     context = PostprocessContext(
         language=options.language,
         input_path=options.input_path,
@@ -518,12 +652,14 @@ def apply_postprocess(
     try:
         with contextlib.redirect_stdout(sys.stderr):
             final_text = deps.postprocessor.process(text, context).strip()
-        del start
         return PostprocessResult(
             text=final_text,
             enabled=True,
             status="success",
             fallback=None,
+            requested=True,
+            metadata=metadata,
+            elapsed_sec=time.perf_counter() - start,
         )
     except Exception as exc:
         print(
@@ -535,7 +671,24 @@ def apply_postprocess(
             enabled=True,
             status="failed",
             fallback="asr_text",
+            requested=True,
+            metadata=metadata,
+            elapsed_sec=time.perf_counter() - start,
         )
+
+
+def postprocessor_metadata(postprocessor: Postprocessor) -> Mapping[str, Any]:
+    metadata_fn = getattr(postprocessor, "metadata", None)
+    if not callable(metadata_fn):
+        return {}
+    metadata = metadata_fn()
+    if not isinstance(metadata, Mapping):
+        return {}
+    return {
+        str(key): value
+        for key, value in metadata.items()
+        if "key" not in str(key).lower()
+    }
 
 
 def write_transcript(text: str, output_path: Path | None) -> None:
@@ -627,8 +780,10 @@ def metadata_payload(
         "postprocess_enabled": result.postprocess.enabled,
         "postprocess": {
             "enabled": result.postprocess.enabled,
+            "requested": result.postprocess.requested,
             "status": result.postprocess.status,
             "fallback": result.postprocess.fallback,
+            **dict(result.postprocess.metadata),
         },
         "timing": dict(result.timing),
     }
@@ -693,12 +848,16 @@ class LocalASRDaemon:
         model: str,
         archive_dir: Path,
         deps: Dependencies | None = None,
+        postprocess_capability_enabled: bool = False,
+        asr_config: ASRRuntimeConfig | None = None,
     ):
         self.socket_path = socket_path
         self.pid_file = pid_file
         self.model = model
         self.archive_dir = archive_dir
         self.deps = deps or Dependencies()
+        self.postprocess_capability_enabled = postprocess_capability_enabled
+        self.asr_config = asr_config or ASRRuntimeConfig(model=model)
         self._running = True
 
     def serve_forever(self) -> int:
@@ -766,10 +925,19 @@ class LocalASRDaemon:
         return {"ok": False, "error": f"unknown action: {action!r}"}
 
     def _transcribe(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        if (
+            bool(request.get("postprocess", False))
+            and not self.postprocess_capability_enabled
+        ):
+            return {
+                "ok": False,
+                "error": "postprocess requested but daemon config has postprocess.enabled=false",
+            }
         options = options_from_daemon_request(
             request,
             default_model=self.model,
             default_archive_dir=self.archive_dir,
+            default_asr_config=self.asr_config,
         )
         with contextlib.redirect_stdout(sys.stderr):
             result = run_pipeline(options, self.deps)
@@ -793,26 +961,34 @@ def options_from_daemon_request(
     *,
     default_model: str,
     default_archive_dir: Path,
+    default_asr_config: ASRRuntimeConfig | None = None,
 ) -> TranscribeOptions:
+    defaults = default_asr_config or ASRRuntimeConfig(model=default_model)
     language_requested = request.get("language")
+    if language_requested is None:
+        language_requested = defaults.language
     return TranscribeOptions(
         input_path=Path(str(request["input"])),
         output_path=None,
-        model=str(request.get("model") or default_model),
+        model=str(request.get("model") or defaults.model or default_model),
         language_requested=str(language_requested) if language_requested else None,
         language=(
             normalize_language(str(language_requested)) if language_requested else None
         ),
         postprocess_enabled=bool(request.get("postprocess", False)),
         max_tokens=int(request.get("max_tokens", 1024)),
-        chunk_seconds=float(request.get("chunk_seconds", 30.0)),
-        chunk_overlap_seconds=float(request.get("chunk_overlap_seconds", 2.0)),
+        chunk_seconds=float(request.get("chunk_seconds", defaults.chunk_seconds)),
+        chunk_overlap_seconds=float(
+            request.get("chunk_overlap_seconds", defaults.chunk_overlap_seconds)
+        ),
         no_chunk=bool(request.get("no_chunk", False)),
         archive_dir=Path(
             str(request.get("archive_dir") or default_archive_dir)
         ).expanduser(),
         archive_audio=str(request.get("archive_audio") or "copy"),
-        prefill_step_size=int(request.get("prefill_step_size", 2048)),
+        prefill_step_size=int(
+            request.get("prefill_step_size", defaults.prefill_step_size)
+        ),
         verbose=False,
     )
 
@@ -831,6 +1007,7 @@ def start_daemon_background(
     log_file: Path,
     model: str,
     archive_dir: Path,
+    config_path: Path | None,
 ) -> int:
     if daemon_status(socket_path):
         print("[local-asr-qwen] daemon already running", file=sys.stderr)
@@ -852,6 +1029,8 @@ def start_daemon_background(
         "--archive-dir",
         str(archive_dir),
     ]
+    if config_path is not None:
+        command.extend(["--config", str(config_path)])
     with log_file.open("ab") as log:
         subprocess.Popen(
             command,
@@ -873,6 +1052,17 @@ def start_daemon_background(
         time.sleep(0.2)
     print("[local-asr-qwen] daemon did not become ready", file=sys.stderr)
     return 1
+
+
+def deps_for_config(
+    config: LocalASRConfig, deps: Dependencies | None = None
+) -> Dependencies:
+    if deps is not None:
+        return deps
+    postprocessor: Postprocessor = NoOpPostprocessor()
+    if config.postprocess.enabled:
+        postprocessor = LLMPostprocessor(config.postprocess)
+    return Dependencies(postprocessor=postprocessor)
 
 
 def stop_daemon(socket_path: Path) -> int:
@@ -928,12 +1118,12 @@ def main(argv=None):
     transcribe.add_argument("--language", "-l")
     transcribe.add_argument("--model")
     transcribe.add_argument("--postprocess", action="store_true")
-    transcribe.add_argument("--max-tokens", type=int, default=1024)
-    transcribe.add_argument("--chunk-seconds", type=float, default=30.0)
-    transcribe.add_argument("--chunk-overlap-seconds", type=float, default=2.0)
+    transcribe.add_argument("--max-tokens", type=int)
+    transcribe.add_argument("--chunk-seconds", type=float)
+    transcribe.add_argument("--chunk-overlap-seconds", type=float)
     transcribe.add_argument("--no-chunk", action="store_true")
     transcribe.add_argument("--archive-dir")
-    transcribe.add_argument("--prefill-step-size", type=int, default=2048)
+    transcribe.add_argument("--prefill-step-size", type=int)
     status = sub.add_parser("status")
     args = parser.parse_args(argv)
     try:
@@ -941,19 +1131,28 @@ def main(argv=None):
             response = request({{"action": "status"}})
             print(response.get("status", "running"))
             return 0
-        response = request({{
+        payload = {{
             "action": "transcribe",
             "input": args.input,
-            "language": args.language,
-            "model": args.model,
             "postprocess": args.postprocess,
-            "max_tokens": args.max_tokens,
-            "chunk_seconds": args.chunk_seconds,
-            "chunk_overlap_seconds": args.chunk_overlap_seconds,
-            "no_chunk": args.no_chunk,
-            "archive_dir": args.archive_dir,
-            "prefill_step_size": args.prefill_step_size,
-        }})
+        }}
+        if args.language is not None:
+            payload["language"] = args.language
+        if args.model is not None:
+            payload["model"] = args.model
+        if args.max_tokens is not None:
+            payload["max_tokens"] = args.max_tokens
+        if args.chunk_seconds is not None:
+            payload["chunk_seconds"] = args.chunk_seconds
+        if args.chunk_overlap_seconds is not None:
+            payload["chunk_overlap_seconds"] = args.chunk_overlap_seconds
+        if args.no_chunk:
+            payload["no_chunk"] = True
+        if args.archive_dir is not None:
+            payload["archive_dir"] = args.archive_dir
+        if args.prefill_step_size is not None:
+            payload["prefill_step_size"] = args.prefill_step_size
+        response = request(payload)
         text = response.get("text", "")
         if args.output:
             with open(args.output, "w", encoding="utf-8") as f:
@@ -1063,15 +1262,26 @@ def build_parser() -> argparse.ArgumentParser:
         default=Path("~/.local/bin/local-asr-qwen").expanduser(),
     )
     shim_parser.add_argument("--socket-path", type=Path, default=DEFAULT_SOCKET_PATH)
+
+    config_parser = subparsers.add_parser("config", help="Manage config files.")
+    config_subparsers = config_parser.add_subparsers(
+        dest="config_command", required=True
+    )
+    init_parser = config_subparsers.add_parser("init")
+    init_parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH)
+    init_parser.add_argument(
+        "--hotwords-path", type=Path, default=DEFAULT_HOTWORDS_PATH
+    )
     return parser
 
 
 def add_daemon_common_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--socket-path", type=Path, default=DEFAULT_SOCKET_PATH)
-    parser.add_argument("--pid-file", type=Path, default=DEFAULT_PID_FILE)
-    parser.add_argument("--log-file", type=Path, default=DEFAULT_LOG_FILE)
-    parser.add_argument("--model", default=default_model())
-    parser.add_argument("--archive-dir", type=Path, default=DEFAULT_ARCHIVE_DIR)
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH)
+    parser.add_argument("--socket-path", type=Path)
+    parser.add_argument("--pid-file", type=Path)
+    parser.add_argument("--log-file", type=Path)
+    parser.add_argument("--model")
+    parser.add_argument("--archive-dir", type=Path)
 
 
 def build_options(args: argparse.Namespace) -> TranscribeOptions:
@@ -1095,6 +1305,21 @@ def build_options(args: argparse.Namespace) -> TranscribeOptions:
     )
 
 
+def resolve_daemon_args(
+    args: argparse.Namespace,
+) -> tuple[LocalASRConfig, Dependencies | None]:
+    config = load_local_asr_config(args.config)
+    return config, None
+
+
+def choose_path(value: Path | None, default: Path) -> Path:
+    return (value or default).expanduser()
+
+
+def choose_str(value: str | None, default: str) -> str:
+    return value if value is not None else default
+
+
 def main(argv: list[str] | None = None, deps: Dependencies | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -1112,6 +1337,13 @@ def main(argv: list[str] | None = None, deps: Dependencies | None = None) -> int
                 if args.require_daemon:
                     print(
                         f"[local-asr-qwen] daemon unavailable: {exc}", file=sys.stderr
+                    )
+                    return 1
+                if options.postprocess_enabled:
+                    print(
+                        "[local-asr-qwen] postprocess requires daemon; "
+                        f"daemon unavailable: {exc}",
+                        file=sys.stderr,
                     )
                     return 1
                 _log(
@@ -1136,31 +1368,42 @@ def main(argv: list[str] | None = None, deps: Dependencies | None = None) -> int
 
     if args.command == "daemon":
         if args.daemon_command == "start":
-            socket_path = args.socket_path.expanduser()
-            pid_file = args.pid_file.expanduser()
-            archive_dir = args.archive_dir.expanduser()
+            config, _ = resolve_daemon_args(args)
+            socket_path = choose_path(args.socket_path, config.daemon.socket_path)
+            pid_file = choose_path(args.pid_file, config.daemon.pid_file)
+            log_file = choose_path(args.log_file, config.daemon.log_file)
+            archive_dir = choose_path(args.archive_dir, config.daemon.archive_dir)
+            model = choose_str(args.model, config.asr.model)
+            daemon_deps = deps_for_config(config, deps if injected_deps else None)
             if args.foreground:
                 return LocalASRDaemon(
                     socket_path=socket_path,
                     pid_file=pid_file,
-                    model=args.model,
+                    model=model,
                     archive_dir=archive_dir,
-                    deps=deps,
+                    deps=daemon_deps,
+                    postprocess_capability_enabled=config.postprocess.enabled,
+                    asr_config=config.asr,
                 ).serve_forever()
             return start_daemon_background(
                 socket_path=socket_path,
                 pid_file=pid_file,
-                log_file=args.log_file.expanduser(),
-                model=args.model,
+                log_file=log_file,
+                model=model,
                 archive_dir=archive_dir,
+                config_path=args.config.expanduser() if args.config else None,
             )
         if args.daemon_command == "serve":
+            config, _ = resolve_daemon_args(args)
+            daemon_deps = deps_for_config(config, deps if injected_deps else None)
             return LocalASRDaemon(
-                socket_path=args.socket_path.expanduser(),
-                pid_file=args.pid_file.expanduser(),
-                model=args.model,
-                archive_dir=args.archive_dir.expanduser(),
-                deps=deps,
+                socket_path=choose_path(args.socket_path, config.daemon.socket_path),
+                pid_file=choose_path(args.pid_file, config.daemon.pid_file),
+                model=choose_str(args.model, config.asr.model),
+                archive_dir=choose_path(args.archive_dir, config.daemon.archive_dir),
+                deps=daemon_deps,
+                postprocess_capability_enabled=config.postprocess.enabled,
+                asr_config=config.asr,
             ).serve_forever()
         if args.daemon_command == "status":
             status = daemon_status(args.socket_path.expanduser())
@@ -1174,6 +1417,11 @@ def main(argv: list[str] | None = None, deps: Dependencies | None = None) -> int
         if args.daemon_command == "install-shim":
             install_shim(args.path.expanduser(), args.socket_path.expanduser())
             print(f"[local-asr-qwen] installed shim to {args.path.expanduser()}")
+            return 0
+
+    if args.command == "config":
+        if args.config_command == "init":
+            init_config_files(args.config, args.hotwords_path)
             return 0
 
     parser.error(f"Unknown command: {args.command}")

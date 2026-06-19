@@ -30,6 +30,10 @@ Implemented and smoke-tested:
 - direct fallback mode
 - default-on Rounds Archive
 - fixed-window chunk pipeline with `--chunk-seconds 30`
+- daemon-side JSON config
+- optional LLM postprocess module
+- hotwords text file for postprocess
+- Ollama `/api/chat` smoke test with `qwen3.5:4b`
 - real local smoke test with `examples/voice_prompts/en_woman.wav`
 
 ## Recommended Runtime Model
@@ -42,6 +46,7 @@ Hermes Agent
     -> Unix domain socket
       -> local-asr-qwen daemon
         -> Qwen ASR model
+        -> optional LLM postprocess
         -> Rounds Archive
 ```
 
@@ -128,6 +133,102 @@ uv run local-asr-qwen daemon start --foreground
 ```
 
 For background daemon logs, use the log file shown below.
+
+## Config File
+
+Create starter config files:
+
+```bash
+uv run local-asr-qwen config init
+```
+
+Default config:
+
+```text
+~/.config/local-asr-qwen/config.json
+```
+
+Default hotwords file:
+
+```text
+~/.config/local-asr-qwen/hotwords.txt
+```
+
+The config is daemon-side only. The thin client/shim does not read it.
+
+If you change `daemon.socket_path`, reinstall the shim because the socket path
+is baked into the shim at install time.
+
+Start with an explicit config:
+
+```bash
+uv run local-asr-qwen daemon start --config ~/.config/local-asr-qwen/config.json
+```
+
+## LLM Postprocess With Ollama
+
+Recommended local Ollama config:
+
+```json
+{
+  "postprocess": {
+    "enabled": true,
+    "provider": "ollama",
+    "base_url": "http://127.0.0.1:11434/api/chat",
+    "model": "qwen3.5:4b",
+    "api_key": "",
+    "temperature": 0.3,
+    "thinking_enabled": false,
+    "timeout_seconds": 30,
+    "hotwords_path": "~/.config/local-asr-qwen/hotwords.txt"
+  }
+}
+```
+
+Why `/api/chat`:
+
+- Ollama also exposes `/v1/chat/completions`.
+- For Qwen3.5, `/api/chat` supports `"think": false`, which keeps postprocess
+  output cleaner.
+- The postprocess module maps `thinking_enabled` to Ollama's `think` field when
+  `base_url` ends with `/api/chat`.
+- Keep `thinking_enabled: false` for faster, cleaner transcript cleanup. Set it
+  to `true` only if you want the Ollama model to reason before producing the
+  final cleaned text.
+
+Installed local models verified:
+
+```text
+qwen3.5:4b
+qwen3.5:9b
+```
+
+Use `qwen3.5:4b` first for lower latency.
+
+Important behavior:
+
+- `postprocess.enabled: true` only enables daemon capability.
+- The client must still pass `--postprocess` for a request to run LLM
+  postprocess.
+- Empty ASR transcripts skip the LLM call.
+- If postprocess fails, the daemon falls back to raw ASR text and records the
+  failure in Rounds Archive metadata.
+
+Hermes command with postprocess:
+
+```bash
+local-asr-qwen transcribe --input {input_path} --output {output_path} --language {language} --postprocess
+```
+
+Hotwords file format:
+
+```text
+# One hotword per line.
+Hermes Agent
+local-asr-qwen
+Qwen3-ASR
+MLX Audio
+```
 
 ## Install The Client Shim
 
@@ -295,7 +396,7 @@ Options:
 - `--chunk-seconds`: fixed chunk length. Default: `30`.
 - `--chunk-overlap-seconds`: chunk overlap. Default: `2`.
 - `--no-chunk`: force a single chunk.
-- `--postprocess`: enable configured postprocessor. Currently this is a hook.
+- `--postprocess`: request daemon-side LLM postprocess for this transcription.
 - `--archive-dir`: override Rounds Archive root.
 - `--direct`: bypass daemon.
 - `--require-daemon`: fail instead of falling back to direct mode.
@@ -329,12 +430,22 @@ Files:
 - `final.txt`: final transcript returned to Hermes.
 - `metadata.json`: model, language, timing, audio metadata, ASR text, final text.
 
-Phase 1 behavior:
+Without postprocess:
 
 ```text
 asr.txt == final.txt
 postprocess_enabled == false
 ```
+
+With postprocess:
+
+```text
+asr.txt      raw merged ASR transcript
+final.txt    postprocessed final text
+metadata.json postprocess status and non-secret LLM metadata
+```
+
+API keys are not written into archive metadata.
 
 ## Troubleshooting
 
