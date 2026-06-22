@@ -939,7 +939,8 @@ async def tts_speech(payload: SpeechRequest, request: Request):
                 detail=f"Reference audio file not found: {payload.ref_audio}",
             )
 
-    await _preflight_model_load(payload.model)
+    if response_format not in ("text", "json", "verbose_json"):
+        await _preflight_model_load(payload.model)
 
     handle = get_inference_broker().submit(
         endpoint_kind="tts",
@@ -1041,6 +1042,48 @@ async def stt_transcriptions(
         timestamp_granularities=timestamp_granularities,
     )
     data = await file.read()
+
+    if response_format in ("text", "json", "verbose_json"):
+        _, ext = os.path.splitext(file.filename or "")
+        suffix = ext or ".mp3"
+        tmp_path = f"/tmp/{time.time()}_{uuid.uuid4().hex}{suffix}"
+
+        try:
+            with open(tmp_path, "wb") as f:
+                f.write(data)
+
+            stt_model = model_provider.load_model(payload.model)
+            gen_kwargs = payload.model_dump(exclude={"model"}, exclude_none=True)
+            signature = inspect.signature(stt_model.generate)
+            gen_kwargs = {
+                key: value
+                for key, value in gen_kwargs.items()
+                if key in signature.parameters or key in _STT_EXTRA_KWARGS
+            }
+
+            result = stt_model.generate(tmp_path, **gen_kwargs)
+            if hasattr(result, "__iter__") and hasattr(result, "__next__"):
+                accumulated = ""
+                for chunk in result:
+                    if isinstance(chunk, str):
+                        accumulated += chunk
+                    else:
+                        accumulated += getattr(chunk, "text", "") or ""
+                full = {"text": accumulated}
+            else:
+                full = sanitize_for_json(result)
+                if not isinstance(full, dict):
+                    full = {"text": str(full)}
+
+            if response_format == "text":
+                return PlainTextResponse((full.get("text") or "").strip())
+            if response_format == "json":
+                return JSONResponse({"text": (full.get("text") or "").strip()})
+            return JSONResponse(full)
+        finally:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+
     tmp = io.BytesIO(data)
     audio, sr = audio_read(tmp, always_2d=False)
     tmp.close()
@@ -1059,46 +1102,6 @@ async def stt_transcriptions(
         normalized_kwargs=payload.model_dump(exclude={"model"}, exclude_none=True),
         stream=payload.stream,
     )
-
-    if response_format in ("text", "json", "verbose_json"):
-        full: Optional[dict] = None
-        accumulated = ""
-        try:
-            while True:
-                chunk = await _next_inference_chunk(handle)
-                if chunk.kind == "done":
-                    break
-                if chunk.kind == "error":
-                    raise chunk.error
-                line = chunk.payload
-                if isinstance(line, bytes):
-                    line = line.decode("utf-8", errors="replace")
-                for raw in str(line).splitlines():
-                    raw = raw.strip()
-                    if not raw:
-                        continue
-                    try:
-                        obj = json.loads(raw)
-                    except Exception:
-                        continue
-                    if isinstance(obj, dict) and (
-                        "segments" in obj or "language" in obj
-                    ):
-                        full = obj
-                    elif isinstance(obj, dict) and "text" in obj:
-                        accumulated += obj.get("text") or ""
-        finally:
-            handle.cancel()
-
-        if full is None:
-            full = {"text": accumulated}
-
-        if response_format == "text":
-            return PlainTextResponse((full.get("text") or "").strip())
-        if response_format == "json":
-            return JSONResponse({"text": (full.get("text") or "").strip()})
-        # verbose_json: full payload (text, segments, language, ...) as-is
-        return JSONResponse(full)
 
     return StreamingResponse(
         _stream_inference_results(handle, request),

@@ -4,7 +4,7 @@ import type React from "react"
 
 import { useState, useRef, useEffect } from "react"
 import { LayoutWrapper } from "@/components/layout-wrapper"
-import { FileText, Upload, MoreVertical, X, ChevronDown, Mic } from "lucide-react"
+import { FileText, Upload, MoreVertical, X, ChevronDown, Mic, Radio } from "lucide-react"
 import Link from "next/link"
 
 interface TranscriptionFile {
@@ -217,6 +217,12 @@ export default function SpeechToTextPage() {
             </p>
           </div>
           <div className="flex items-center space-x-3">
+            <Link href="/speech-to-text/record">
+              <button className="flex items-center space-x-2 bg-emerald-500 hover:bg-emerald-600 text-white px-4 py-2 rounded-lg transition-colors">
+                <Radio className="h-5 w-5" />
+                <span>Record</span>
+              </button>
+            </Link>
             <Link href="/speech-to-text/realtime">
               <button className="flex items-center space-x-2 bg-sky-500 hover:bg-sky-600 text-white px-4 py-2 rounded-lg transition-colors">
                 <Mic className="h-5 w-5" />

@@ -40,6 +40,7 @@ Thumbs.db
 
 test.ipynb
 output/
+models/
 *.safetensors
 
 # uv
