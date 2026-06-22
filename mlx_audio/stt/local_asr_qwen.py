@@ -892,7 +892,9 @@ class LocalASRDaemon:
             response = self._dispatch(request)
         except Exception as exc:
             response = {"ok": False, "error": str(exc)}
-        conn.sendall(json.dumps(response, ensure_ascii=False).encode("utf-8") + b"\n")
+        payload = json.dumps(response, ensure_ascii=False).encode("utf-8") + b"\n"
+        with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+            conn.sendall(payload)
 
     def _read_request(self, conn: socket.socket) -> dict[str, Any]:
         chunks = []

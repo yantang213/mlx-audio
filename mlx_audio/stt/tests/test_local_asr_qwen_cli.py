@@ -470,6 +470,33 @@ def test_daemon_rejects_postprocess_when_config_disabled(tmp_path):
     assert not (tmp_path / "runs").exists()
 
 
+def test_daemon_ignores_broken_pipe_on_response(tmp_path):
+    class BrokenPipeConn:
+        def __init__(self):
+            self._sent_request = False
+
+        def recv(self, size):
+            del size
+            if self._sent_request:
+                return b""
+            self._sent_request = True
+            return b'{"action":"status"}\n'
+
+        def sendall(self, payload):
+            del payload
+            raise BrokenPipeError("client closed")
+
+    daemon = cli.LocalASRDaemon(
+        socket_path=tmp_path / "daemon.sock",
+        pid_file=tmp_path / "daemon.pid",
+        model="m",
+        archive_dir=tmp_path / "runs",
+        deps=deps(),
+    )
+
+    daemon._handle_connection(BrokenPipeConn())
+
+
 def test_daemon_request_uses_asr_config_defaults(tmp_path):
     options = cli.options_from_daemon_request(
         {"input": str(tmp_path / "input.wav")},
