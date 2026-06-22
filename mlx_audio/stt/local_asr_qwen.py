@@ -27,6 +27,7 @@ import numpy as np
 from mlx_audio.stt.local_asr_qwen_postprocess import (
     LLMPostprocessor,
     PostprocessConfig,
+    postprocess_input_format,
 )
 
 DEFAULT_MODEL_REPO = "mlx-community/Qwen3-ASR-0.6B-8bit"
@@ -506,6 +507,7 @@ def sample_config_payload(hotwords_path: Path) -> dict[str, Any]:
             "api_key": "",
             "temperature": 0.3,
             "thinking_enabled": False,
+            "num_ctx": 8192,
             "timeout_seconds": 30,
             "hotwords_path": str(hotwords_path),
         },
@@ -641,7 +643,10 @@ def apply_postprocess(
         )
 
     start = time.perf_counter()
-    metadata = postprocessor_metadata(deps.postprocessor)
+    metadata = {
+        **postprocessor_metadata(deps.postprocessor),
+        "input_format": postprocess_input_format(chunks),
+    }
     context = PostprocessContext(
         language=options.language,
         input_path=options.input_path,

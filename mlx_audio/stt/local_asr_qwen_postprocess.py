@@ -12,6 +12,17 @@ from typing import Any, Mapping, Sequence
 
 HOTWORDS_PLACEHOLDER = "{{HOTWORDS}}"
 MAX_ENVELOPE_CHARS = 16_000
+RAW_TRANSCRIPT_INPUT_FORMAT = "raw_transcript"
+CHUNKED_TRANSCRIPT_INPUT_FORMAT = "chunked_transcript"
+
+CHUNK_BOUNDARY_PROMPT = """# Chunk 边界处理
+
+本次输入可能按音频时间顺序提供多个 ASR chunk。相邻 chunk 可能存在时间重叠，重叠程度以 chunk 的 start_sec / end_sec 时间范围为准。
+
+- chunk 标记、编号和时间戳只用于理解顺序与边界，不是最终输出内容。
+- 边界附近可能出现重复词句、半句截断、漏接或过渡不自然；请结合相邻 chunk 上下文整理为自然连续的文本。
+- 删除由重叠导致的重复内容，但不要删除用户真实表达的信息。
+- 不要在最终输出中保留 chunk 标记、编号或时间戳。"""
 
 DEFAULT_SYSTEM_PROMPT = """# 角色
 
@@ -249,6 +260,7 @@ class PostprocessConfig:
     api_key_env: str | None = None
     temperature: float = 0.3
     thinking_enabled: bool = False
+    num_ctx: int | None = 8192
     timeout_seconds: float = 30.0
     hotwords_path: Path | None = None
 
@@ -270,6 +282,7 @@ class PostprocessConfig:
             api_key_env=str(api_key_env) if api_key_env else None,
             temperature=float(payload.get("temperature", 0.3)),
             thinking_enabled=bool(payload.get("thinking_enabled", False)),
+            num_ctx=_optional_int(payload.get("num_ctx", 8192)),
             timeout_seconds=float(payload.get("timeout_seconds", 30.0)),
             hotwords_path=(
                 Path(str(hotwords_path)).expanduser() if hotwords_path else None
@@ -282,8 +295,22 @@ class PostprocessConfig:
             "base_url": self.base_url,
             "model": self.model,
             "thinking_enabled": self.thinking_enabled,
+            "num_ctx": self.num_ctx,
             "hotwords_path": str(self.hotwords_path) if self.hotwords_path else None,
         }
+
+
+def _optional_int(value: Any) -> int | None:
+    if value is None:
+        return None
+    return int(value)
+
+
+@dataclass(frozen=True)
+class PostprocessPrompt:
+    system_prompt: str
+    user_prompt: str
+    input_format: str
 
 
 class LLMPostprocessor:
@@ -294,18 +321,19 @@ class LLMPostprocessor:
         return self.config.metadata()
 
     def process(self, text: str, context: Any) -> str:
-        del context
         if not text.strip():
             return text.strip()
         hotwords = load_hotwords(self.config.hotwords_path)
-        system_prompt, user_prompt = compose_postprocess_prompts(
-            text, hotwords=hotwords
+        prompt = compose_postprocess_prompts(
+            text,
+            hotwords=hotwords,
+            chunks=getattr(context, "chunks", None),
         )
         response = send_chat_request(
             config=self.config,
             messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
+                {"role": "system", "content": prompt.system_prompt},
+                {"role": "user", "content": prompt.user_prompt},
             ],
         )
         return clean_postprocess_output(response)
@@ -355,21 +383,88 @@ def build_hotword_block(hotwords: Sequence[str]) -> str:
     )
 
 
+def postprocess_input_format(chunks: Sequence[Any] | None = None) -> str:
+    if chunks is not None and len(chunks) >= 2:
+        return CHUNKED_TRANSCRIPT_INPUT_FORMAT
+    return RAW_TRANSCRIPT_INPUT_FORMAT
+
+
 def compose_postprocess_prompts(
-    raw_text: str, *, hotwords: Sequence[str] = ()
-) -> tuple[str, str]:
+    raw_text: str,
+    *,
+    hotwords: Sequence[str] = (),
+    chunks: Sequence[Any] | None = None,
+) -> PostprocessPrompt:
+    input_format = postprocess_input_format(chunks)
     system_prompt = DEFAULT_SYSTEM_PROMPT.replace(
         HOTWORDS_PLACEHOLDER, build_hotword_block(hotwords)
     )
+    if input_format == CHUNKED_TRANSCRIPT_INPUT_FORMAT:
+        system_prompt = system_prompt.replace(
+            "\n# 二、结构化判断（核心）",
+            f"\n{CHUNK_BOUNDARY_PROMPT}\n\n# 二、结构化判断（核心）",
+        )
     system_prompt = f"{system_prompt}\n\n{INJECTION_DEFENSE}"
-    escaped = sanitize_for_xml_envelope(raw_text, "raw_transcript")
-    user_prompt = (
-        "下面是本次语音输入的原始转写。请按 system prompt 的任务描述整理后输出，"
-        "整理结果会被原样返回给调用方。\n\n"
-        f"<raw_transcript>\n{escaped}\n</raw_transcript>\n\n"
-        "只输出整理后的文本正文。"
+
+    if input_format == CHUNKED_TRANSCRIPT_INPUT_FORMAT:
+        envelope = build_chunked_transcript_envelope(chunks or ())
+        user_prompt = (
+            "下面是本次语音输入按时间顺序排列的 ASR chunk。请按 system prompt "
+            "的任务描述整理后输出，整理结果会被原样返回给调用方。"
+            "不要在最终输出中保留 chunk 标记、编号或时间戳。\n\n"
+            f"{envelope}\n\n"
+            "只输出整理后的文本正文。"
+        )
+    else:
+        escaped = sanitize_for_xml_envelope(raw_text, "raw_transcript")
+        user_prompt = (
+            "下面是本次语音输入的原始转写。请按 system prompt 的任务描述整理后输出，"
+            "整理结果会被原样返回给调用方。\n\n"
+            f"<raw_transcript>\n{escaped}\n</raw_transcript>\n\n"
+            "只输出整理后的文本正文。"
+        )
+
+    return PostprocessPrompt(
+        system_prompt=system_prompt,
+        user_prompt=user_prompt,
+        input_format=input_format,
     )
-    return system_prompt, user_prompt
+
+
+def build_chunked_transcript_envelope(chunks: Sequence[Any]) -> str:
+    ordered = sorted(chunks, key=lambda chunk: getattr(chunk, "index", 0))
+    lines = ["<chunked_transcript>"]
+    closing = "\n</chunked_transcript>"
+
+    for chunk in ordered:
+        header = (
+            f'<chunk index="{getattr(chunk, "index", 0)}" '
+            f'start_sec="{_format_seconds(getattr(chunk, "start_sec", 0.0))}" '
+            f'end_sec="{_format_seconds(getattr(chunk, "end_sec", 0.0))}">'
+        )
+        footer = "</chunk>"
+        text = sanitize_for_xml_envelope(str(getattr(chunk, "text", "")), "chunk")
+        prefix = "\n".join(lines + [header])
+        suffix = f"\n{footer}{closing}"
+        available = MAX_ENVELOPE_CHARS - len(prefix) - len(suffix) - 1
+        if available <= 0:
+            break
+        if len(text) > available:
+            marker = "...[truncated]"
+            text = text[: max(0, available - len(marker))] + marker
+            lines.extend([header, text, footer])
+            break
+        lines.extend([header, text, footer])
+
+    lines.append("</chunked_transcript>")
+    return "\n".join(lines)
+
+
+def _format_seconds(value: Any) -> str:
+    try:
+        return f"{float(value):.3f}"
+    except (TypeError, ValueError):
+        return "0.000"
 
 
 def sanitize_for_xml_envelope(raw: str, tag: str) -> str:
@@ -495,12 +590,15 @@ def send_chat_request(
 ) -> str:
     url = build_chat_url(config.base_url)
     if url.endswith("/api/chat"):
+        options: dict[str, Any] = {"temperature": config.temperature}
+        if config.num_ctx is not None:
+            options["num_ctx"] = config.num_ctx
         body = {
             "model": config.model,
             "messages": list(messages),
             "stream": False,
             "think": config.thinking_enabled,
-            "options": {"temperature": config.temperature},
+            "options": options,
         }
     else:
         body = {

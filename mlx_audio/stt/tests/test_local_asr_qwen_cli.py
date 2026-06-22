@@ -74,6 +74,7 @@ class MetadataPostprocessor:
             "provider": "ollama",
             "base_url": "http://127.0.0.1:11434/api/chat",
             "model": "qwen3.5:4b",
+            "num_ctx": 8192,
             "hotwords_path": "/tmp/hotwords.txt",
         }
 
@@ -326,6 +327,7 @@ def test_enabled_postprocessor_updates_final_text_and_preserves_asr(tmp_path):
     )
     assert metadata["postprocess_enabled"] is True
     assert metadata["postprocess"]["status"] == "success"
+    assert metadata["postprocess"]["input_format"] == "raw_transcript"
     assert metadata["asr_text"] == "今天下午三点讨论 ASR。"
     assert metadata["final_text"] == "今天下午三点讨论 ASR 接口。"
 
@@ -381,7 +383,36 @@ def test_postprocess_metadata_excludes_api_key(tmp_path):
     assert metadata["postprocess"]["provider"] == "ollama"
     assert metadata["postprocess"]["base_url"] == "http://127.0.0.1:11434/api/chat"
     assert metadata["postprocess"]["model"] == "qwen3.5:4b"
+    assert metadata["postprocess"]["num_ctx"] == 8192
     assert metadata["postprocess"]["hotwords_path"] == "/tmp/hotwords.txt"
+
+
+def test_postprocess_metadata_records_chunked_input_format(tmp_path):
+    audio = write_audio(tmp_path)
+    archive_dir = tmp_path / "runs"
+
+    code = cli.main(
+        [
+            "transcribe",
+            "--input",
+            str(audio),
+            "--postprocess",
+            "--archive-dir",
+            str(archive_dir),
+        ],
+        deps=deps(
+            asr_runner=FakeASRRunner(text="chunk {index} ASR"),
+            audio_loader=FakeAudioLoader(duration_sec=61, sample_rate=1),
+            postprocessor=TransformPostprocessor(),
+        ),
+    )
+
+    metadata = json.loads((run_dir(archive_dir) / "metadata.json").read_text("utf-8"))
+
+    assert code == 0
+    assert metadata["chunk_count"] == 3
+    assert metadata["postprocess"]["status"] == "success"
+    assert metadata["postprocess"]["input_format"] == "chunked_transcript"
 
 
 def test_config_init_writes_config_and_hotwords(tmp_path, capsys):
@@ -409,6 +440,7 @@ def test_config_init_writes_config_and_hotwords(tmp_path, capsys):
     assert config["postprocess"]["model"] == "qwen3.5:4b"
     assert "api_key" in config["postprocess"]
     assert config["postprocess"]["thinking_enabled"] is False
+    assert config["postprocess"]["num_ctx"] == 8192
     assert hotwords_path.exists()
 
 
@@ -444,6 +476,7 @@ def test_load_local_config_expands_paths(tmp_path):
     assert config.postprocess.enabled is True
     assert config.postprocess.api_key == "secret"
     assert config.postprocess.thinking_enabled is True
+    assert config.postprocess.num_ctx == 8192
 
 
 def test_daemon_rejects_postprocess_when_config_disabled(tmp_path):
