@@ -58,6 +58,20 @@ def test_compose_postprocess_prompts_wraps_raw_transcript():
     assert "只输出整理后的文本正文" in user_prompt
 
 
+def test_compose_postprocess_prompts_uses_structured_postprocess_prompt():
+    system_prompt, _ = compose_postprocess_prompts("帮我整理一下几个事项")
+
+    assert "ASR 系统中的「清晰结构」后处理模块" in system_prompt
+    assert "# 二、结构化判断（核心）" in system_prompt
+    assert "轻量整理模式（默认）" in system_prompt
+    assert "结构化整理模式" in system_prompt
+    assert "事项 ≥ 3 条" in system_prompt
+    assert "照抄原结构 = 失败" in system_prompt
+    assert "结构化不是摘要" in system_prompt
+    assert "我之前也跟他说过要这样做" in system_prompt
+    assert "直接输出最终正文" in system_prompt
+
+
 @pytest.mark.parametrize(
     ("raw", "expected"),
     [
