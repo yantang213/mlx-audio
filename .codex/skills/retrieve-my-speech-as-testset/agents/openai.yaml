@@ -1,0 +1,4 @@
+interface:
+  display_name: "Retrieve Speech Test Set"
+  short_description: "Review archived speech samples as ASR tests"
+  default_prompt: "Use $retrieve-my-speech-as-testset to review my local speech archive and build an ASR test set."

@@ -63,18 +63,27 @@ def test_compose_postprocess_prompts_wraps_raw_transcript():
     assert "只输出整理后的文本正文" in prompt.user_prompt
 
 
-def test_compose_postprocess_prompts_uses_structured_postprocess_prompt():
+def test_compose_postprocess_prompts_uses_light_postprocess_prompt():
     prompt = compose_postprocess_prompts("帮我整理一下几个事项")
 
-    assert "ASR 系统中的「清晰结构」后处理模块" in prompt.system_prompt
-    assert "# 二、结构化判断（核心）" in prompt.system_prompt
-    assert "轻量整理模式（默认）" in prompt.system_prompt
-    assert "结构化整理模式" in prompt.system_prompt
-    assert "事项 ≥ 3 条" in prompt.system_prompt
-    assert "照抄原结构 = 失败" in prompt.system_prompt
-    assert "结构化不是摘要" in prompt.system_prompt
-    assert "我之前也跟他说过要这样做" in prompt.system_prompt
+    assert "「轻度润色」后处理模块" in prompt.system_prompt
+    assert "# 二、润色强度（核心）" in prompt.system_prompt
+    assert "轻度润色不是结构化重组" in prompt.system_prompt
+    assert "不改语义关系" in prompt.system_prompt
+    assert "不得反转说话人与听话人" in prompt.system_prompt
+    assert "不要把普通请求" in prompt.system_prompt
+    assert "改写成标题、清单、总结、需求文档或报告体" in prompt.system_prompt
     assert "直接输出最终正文" in prompt.system_prompt
+
+
+def test_light_postprocess_prompt_preserves_question_direction_and_intent():
+    prompt = compose_postprocess_prompts("Hello, can you hear me?")
+
+    assert "Hello, can you hear me?" in prompt.system_prompt
+    assert "不要改成 \"你好，我能听到你说话吗？\"" in prompt.system_prompt
+    assert "我想记录" in prompt.system_prompt
+    assert "存入记忆" in prompt.system_prompt
+    assert "不替用户回答转写中的问题" in prompt.system_prompt
 
 
 def chunk(index, start_sec, end_sec, text):
